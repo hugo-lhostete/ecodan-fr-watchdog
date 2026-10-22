@@ -1,0 +1,219 @@
+# =============================================================================
+#  ecodan-watchdog.yaml : chien de garde "bail HA" résident dans l'ESP
+# =============================================================================
+#  Package ESPHome pour le firmware gekkekoe/esphome-ecodan-hp (AtomS3 Lite, z1).
+#  À inclure APRÈS les fichiers du firmware (zone1, server-control-z1,
+#  auto-adaptive, labels) car il référence leurs ids et leurs libellés.
+#
+#  Principe : HA "renouvelle un bail" toutes les 5 min en appuyant sur le bouton
+#  « Watchdog HA: battement ». Tant que la PAC est dans un état piloté par HA
+#  (mode « Temp eau départ chauffage », ou Auto-Adaptatif actif, ou chauffage
+#  interdit par server control) et que le bail expire, l'ESP :
+#    1. coupe l'Auto-Adaptatif,
+#    2. lève les interdictions server control (chauffage z1, ECS),
+#    3. remet le mode PAC sur « Courbe de compensation » (loi d'eau native FTC).
+#  Rien d'autre. Si la PAC est déjà en courbe native, le watchdog ne fait rien.
+#
+#  Il ne dépend ni de HA, ni du réseau, ni du wifi : tout est dans l'ESP.
+#  Il survit aux redémarrages (délai et interrupteur sont restaurés en flash)
+#  et, au démarrage, le bail repart de zéro : HA a un délai complet pour revenir.
+#
+#  Entités créées (ids HA à vérifier après flash, noms français) :
+#    button.*_watchdog_ha_battement      <- HA appuie toutes les 5 min
+#    button.*_watchdog_ha_test_du_repli  <- test manuel du repli
+#    switch.*_watchdog_ha_actif          <- ON par défaut ; OFF pour tests manuels
+#    number.*_watchdog_ha_delai_bail     <- minutes, défaut 45
+#    number.*_watchdog_ha_delai_retour_temperature <- minutes, défaut 60
+#    sensor.*_watchdog_ha_age_du_bail    <- minutes depuis le dernier battement
+#    sensor.*_watchdog_ha_nombre_de_replis
+#    binary_sensor.*_watchdog_ha_repli_actif
+#    text_sensor.*_watchdog_ha_etat
+# =============================================================================
+
+globals:
+  # 0 = pas encore initialisé (fait au premier passage de l'intervalle)
+  - id: wd_last_beat_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: wd_last_feedback_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: wd_decision          # 0 rien, 1 bail expiré, 2 retour température périmé, 3 test
+    type: int
+    initial_value: '0'
+  - id: wd_fallback_count
+    type: int
+    restore_value: true
+    initial_value: '0'
+  - id: wd_fallback_flag
+    type: bool
+    initial_value: 'false'
+
+switch:
+  - platform: template
+    id: wd_enabled
+    name: "Watchdog HA: actif"
+    icon: mdi:shield-check
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+number:
+  - platform: template
+    id: wd_lease_timeout_min
+    name: "Watchdog HA: délai bail"
+    icon: mdi:timer-sand
+    unit_of_measurement: "min"
+    optimistic: true
+    restore_value: true
+    initial_value: 45
+    min_value: 15
+    max_value: 240
+    step: 5
+    mode: box
+    entity_category: config
+  - platform: template
+    id: wd_feedback_timeout_min
+    name: "Watchdog HA: délai retour température"
+    icon: mdi:thermometer-alert
+    unit_of_measurement: "min"
+    optimistic: true
+    restore_value: true
+    initial_value: 60
+    min_value: 20
+    max_value: 240
+    step: 5
+    mode: box
+    entity_category: config
+  # Mémorise l'heure de la dernière écriture du retour de température par HA.
+  # Écrire la même valeur compte : HA doit réécrire au moins toutes les 10 min.
+  - id: !extend temperature_feedback_z1
+    on_value:
+      - lambda: id(wd_last_feedback_ms) = millis();
+
+button:
+  - platform: template
+    id: wd_heartbeat
+    name: "Watchdog HA: battement"
+    icon: mdi:heart-pulse
+    on_press:
+      - lambda: |-
+          id(wd_last_beat_ms) = millis();
+          if (id(wd_fallback_flag)) {
+            id(wd_fallback_flag) = false;
+            id(wd_fallback_active).publish_state(false);
+          }
+  - platform: template
+    id: wd_test_fallback
+    name: "Watchdog HA: test du repli"
+    icon: mdi:alert-octagon-outline
+    entity_category: diagnostic
+    on_press:
+      - lambda: id(wd_decision) = 3;
+      - script.execute: wd_fallback
+
+sensor:
+  - platform: template
+    id: wd_lease_age
+    name: "Watchdog HA: âge du bail"
+    icon: mdi:timer-outline
+    unit_of_measurement: "min"
+    accuracy_decimals: 0
+    state_class: measurement
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: wd_fallback_counter
+    name: "Watchdog HA: nombre de replis"
+    icon: mdi:counter
+    accuracy_decimals: 0
+    state_class: total_increasing
+    entity_category: diagnostic
+    update_interval: never
+
+binary_sensor:
+  - platform: template
+    id: wd_fallback_active
+    name: "Watchdog HA: repli actif"
+    device_class: problem
+    entity_category: diagnostic
+
+text_sensor:
+  - platform: template
+    id: wd_status
+    name: "Watchdog HA: état"
+    icon: mdi:shield-half-full
+    entity_category: diagnostic
+    update_interval: never
+
+script:
+  - id: wd_fallback
+    mode: single
+    then:
+      - logger.log:
+          level: WARN
+          format: "Watchdog HA: REPLI sur la courbe de compensation (motif %d)"
+          args: ['id(wd_decision)']
+      # 1. plus de régulation par l'ESP
+      - switch.turn_off: auto_adaptive_control_enabled
+      # 2. lever les interdictions (sinon la PAC resterait à l'arrêt)
+      - switch.turn_off: heatpump_switch_server_control_prohibit_z1_heating
+      - switch.turn_off: heatpump_switch_server_control_prohibit_dhw
+      # 3. loi d'eau native de la FTC
+      - select.set:
+          id: heatpump_select_operating_mode
+          option: "${heat_compensation_curve}"
+      - lambda: |-
+          id(wd_fallback_count) += 1;
+          id(wd_fallback_counter).publish_state(id(wd_fallback_count));
+          id(wd_fallback_flag) = true;
+          id(wd_fallback_active).publish_state(true);
+          const char *why = "bail HA expiré";
+          if (id(wd_decision) == 2) why = "retour de température périmé";
+          if (id(wd_decision) == 3) why = "test manuel";
+          char buf[96];
+          snprintf(buf, sizeof(buf), "REPLI courbe native (%s)", why);
+          id(wd_status).publish_state(buf);
+          id(wd_decision) = 0;
+
+interval:
+  - interval: 30s
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          // première exécution : le bail démarre au boot
+          if (id(wd_last_beat_ms) == 0) id(wd_last_beat_ms) = now;
+          if (id(wd_last_feedback_ms) == 0) id(wd_last_feedback_ms) = now;
+
+          const float beat_age_min = (uint32_t)(now - id(wd_last_beat_ms)) / 60000.0f;
+          const float fb_age_min = (uint32_t)(now - id(wd_last_feedback_ms)) / 60000.0f;
+          id(wd_lease_age).publish_state(beat_age_min);
+
+          const bool aa_on = id(auto_adaptive_control_enabled).state;
+          const bool flow_mode =
+              id(heatpump_select_operating_mode).active_index().value_or(-1) == 1;  // "Temp eau départ chauffage"
+          const bool prohibit_on = id(heatpump_switch_server_control_prohibit_z1_heating).state;
+          const bool ha_controlled = aa_on || flow_mode || prohibit_on;
+
+          id(wd_decision) = 0;
+          char buf[96];
+          if (!id(wd_enabled).state) {
+            id(wd_status).publish_state("Inactif (interrupteur coupé)");
+          } else if (!ha_controlled) {
+            if (id(wd_fallback_flag))
+              id(wd_status).publish_state("REPLI actif : en courbe native, attente du battement de HA");
+            else
+              id(wd_status).publish_state("Veille : PAC en courbe native");
+          } else if (beat_age_min >= id(wd_lease_timeout_min).state) {
+            id(wd_decision) = 1;
+          } else if (aa_on && fb_age_min >= id(wd_feedback_timeout_min).state) {
+            id(wd_decision) = 2;
+          } else {
+            snprintf(buf, sizeof(buf), "OK : bail vu il y a %.0f min (délai %.0f)",
+                     beat_age_min, id(wd_lease_timeout_min).state);
+            id(wd_status).publish_state(buf);
+          }
+      - if:
+          condition:
+            lambda: 'return id(wd_decision) == 1 || id(wd_decision) == 2;'
+          then:
+            - script.execute: wd_fallback

@@ -1,0 +1,108 @@
+name: Build Ecodan FR + chien de garde ESP
+
+# Construit le firmware gekkekoe/esphome-ecodan-hp (esp32s3, zone 1, français)
+# AVEC le chien de garde (confs/ecodan-watchdog.yaml), à chaque nouvelle release amont,
+# et publie un manifest.json lu par l'entité HA « Firmware Update » de l'ESP.
+
+on:
+  schedule:
+    - cron: '17 5 * * *'          # contrôle quotidien de la release amont
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: "Tag amont à construire (vide = dernière release gekkekoe)"
+        required: false
+        default: ""
+      force:
+        description: "Reconstruire même si la release existe déjà"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ["confs/ecodan-watchdog.yaml", "WATCHDOG_VERSION", "scripts/**", ".github/workflows/build-ecodan-fr.yml"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ecodan
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: gekkekoe/esphome-ecodan-hp
+  BOARD: esp32s3
+  LANG_CODE: fr
+  MIN_AGE_DAYS: "2"     # on laisse 2 jours à l'amont pour corriger une release bancale
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Résoudre la version amont à construire
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_TAG: ${{ inputs.upstream_tag }}
+          IN_FORCE: ${{ inputs.force }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          TAG="${IN_TAG:-}"
+          if [ -z "$TAG" ]; then
+            IFS=$'\t' read -r TAG PUB < <(gh api "repos/$UPSTREAM/releases/latest" --jq '[.tag_name,.published_at]|@tsv')
+            AGE_DAYS=$(( ( $(date +%s) - $(date -d "$PUB" +%s) ) / 86400 ))
+            if [ "$EVENT" = schedule ] && [ "$AGE_DAYS" -lt "$MIN_AGE_DAYS" ]; then
+              echo "Release amont $TAG trop récente ($AGE_DAYS j < $MIN_AGE_DAYS j) : on attend."
+              echo "build=false" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+          fi
+          WD="$(tr -d ' \n' < WATCHDOG_VERSION)"
+          OWN_TAG="${TAG}-wd${WD}"
+          if gh release view "$OWN_TAG" >/dev/null 2>&1 && [ "${IN_FORCE:-false}" != "true" ]; then
+            echo "Release $OWN_TAG déjà construite."; echo "build=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          { echo "build=true"; echo "tag=$TAG"; echo "wd=$WD"; echo "own_tag=$OWN_TAG"; } >> "$GITHUB_OUTPUT"
+          echo "À construire : $OWN_TAG"
+
+      - name: Cloner l'amont au tag
+        if: steps.v.outputs.build == 'true'
+        run: git clone --depth 1 --branch "${{ steps.v.outputs.tag }}" "https://github.com/$UPSTREAM" upstream
+
+      - name: Préparer build.yaml / ota.yaml
+        if: steps.v.outputs.build == 'true'
+        run: bash scripts/prepare_build.sh upstream "${{ steps.v.outputs.tag }}" "${{ steps.v.outputs.wd }}" "${{ github.repository }}"
+
+      - name: Python
+        if: steps.v.outputs.build == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Valider la configuration (échoue avant la compilation)
+        if: steps.v.outputs.build == 'true'
+        run: |
+          pip install wheel esphome
+          esphome config build.yaml > /dev/null
+
+      - name: Compiler
+        if: steps.v.outputs.build == 'true'
+        run: esphome compile build.yaml
+
+      - name: Publier la release
+        if: steps.v.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          P="$(cat VERSION_STRING)"
+          cp .esphome/build/ecodan-heatpump/build/firmware.ota.bin     "$P.ota.bin"
+          cp .esphome/build/ecodan-heatpump/build/firmware.factory.bin "$P.factory.bin"
+          MD5=$(md5sum "$P.ota.bin" | cut -d ' ' -f 1)
+          sed "s/FIRMWARE_VERSION/$P/g; s/MD5OTA/$MD5/g; s/FILEOTA/$P.ota.bin/g; s/FILEFACTORY/$P.factory.bin/g" \
+              MANIFEST_TEMPLATE.json > manifest.json
+          cat manifest.json
+          gh release create "${{ steps.v.outputs.own_tag }}" "$P.ota.bin" "$P.factory.bin" manifest.json \
+            --latest --title "${{ steps.v.outputs.own_tag }}" \
+            --notes "Amont gekkekoe/esphome-ecodan-hp ${{ steps.v.outputs.tag }} + chien de garde ESP v${{ steps.v.outputs.wd }} (esp32s3, z1, fr)."
