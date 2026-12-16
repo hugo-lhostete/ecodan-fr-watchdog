@@ -83,7 +83,9 @@ jobs:
       - name: Valider la configuration (échoue avant la compilation)
         if: steps.v.outputs.build == 'true'
         run: |
-          pip install wheel esphome
+          # ESPHome figé : la 2026.12 passe à ESP-IDF 6.1 (picolibc), qui ne compile pas
+          # le code amont jusqu'au tag 2026-12-16.02 inclus (conflit std::isnan).
+          pip install wheel "esphome==2026.11.3"
           esphome config build.yaml > /dev/null
 
       - name: Compiler
